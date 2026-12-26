@@ -13,6 +13,7 @@ import {
   ArrowLeft,
   ShieldCheck,
   Package,
+  ShoppingBag,
   Loader2,
   CheckCircle,
   AlertCircle,
@@ -21,6 +22,7 @@ import {
 } from "lucide-react";
 import Navbar from "@/components/Navbar";
 import Footer from "@/components/Footer";
+import AdminOrders from "@/components/AdminOrders";
 import { useAuth } from "@/context/AuthContext";
 import { db, storage } from "@/utils/firebase";
 import {
@@ -39,6 +41,8 @@ export default function AdminPage() {
   const { user, isAdmin, loading: authLoading, loginWithGoogle, logout } = useAuth();
   const router = useRouter();
 
+  const [activeTab, setActiveTab] = useState("products");
+  const [ordersCount, setOrdersCount] = useState(null);
   const [products, setProducts] = useState([]);
   const [loadingProducts, setLoadingProducts] = useState(true);
   const [isFormOpen, setIsFormOpen] = useState(false);
@@ -301,7 +305,7 @@ export default function AdminPage() {
               <ShieldCheck size={32} className="text-cream" />
             </div>
             <h1 className="font-serif text-2xl font-bold text-cream">Admin Portal</h1>
-            <p className="text-cream text-sm mt-1">Bhangro Product Management</p>
+            <p className="text-cream text-sm mt-1">Bhangro Product & Order Management</p>
           </div>
 
           {/* Login Card */}
@@ -363,17 +367,53 @@ export default function AdminPage() {
                 <ShieldCheck size={16} /> Admin Portal
               </div>
               <h1 className="mt-1 font-serif text-3xl font-bold text-hemp-900">
-                Product Management
+                {activeTab === "products" ? "Product Management" : "Order Management"}
               </h1>
               <p className="mt-1 text-sm text-hemp-700">
-                Create, update, and manage products stored in your Firebase collection.
+                {activeTab === "products"
+                  ? "Create, update, and manage products stored in your Firebase collection."
+                  : "Review customer orders and update their fulfillment status."}
               </p>
             </div>
+            {activeTab === "products" && (
+              <button
+                onClick={handleOpenAdd}
+                className="inline-flex cursor-pointer items-center gap-2 rounded-full bg-rust-500 px-6 py-3 text-sm font-semibold text-cream hover:bg-rust-600 shadow-md transition"
+              >
+                <Plus size={18} /> Add New Product
+              </button>
+            )}
+          </div>
+
+          {/* Section Tabs */}
+          <div className="mb-6 inline-flex rounded-full bg-hemp-200 p-1.5 border border-hemp-300/70 shadow-sm">
             <button
-              onClick={handleOpenAdd}
-              className="inline-flex cursor-pointer items-center gap-2 rounded-full bg-rust-500 px-6 py-3 text-sm font-semibold text-cream hover:bg-rust-600 shadow-md transition"
+              onClick={() => {
+                setActiveTab("products");
+                setErrorMsg("");
+                setSuccessMsg("");
+              }}
+              className={`inline-flex cursor-pointer items-center gap-2 rounded-full px-5 py-2 text-sm font-semibold transition ${
+                activeTab === "products"
+                  ? "bg-hemp-800 text-cream shadow-sm"
+                  : "text-hemp-800 hover:bg-hemp-100/70"
+              }`}
             >
-              <Plus size={18} /> Add New Product
+              <Package size={16} /> Products ({products.length})
+            </button>
+            <button
+              onClick={() => {
+                setActiveTab("orders");
+                setErrorMsg("");
+                setSuccessMsg("");
+              }}
+              className={`inline-flex cursor-pointer items-center gap-2 rounded-full px-5 py-2 text-sm font-semibold transition ${
+                activeTab === "orders"
+                  ? "bg-hemp-800 text-cream shadow-sm"
+                  : "text-hemp-800 hover:bg-hemp-100/70"
+              }`}
+            >
+              <ShoppingBag size={16} /> Orders{ordersCount !== null ? ` (${ordersCount})` : ""}
             </button>
           </div>
 
@@ -402,7 +442,20 @@ export default function AdminPage() {
             </div>
           )}
 
-          {/* Products List Table / Grid */}
+          {/* Active Tab Content */}
+          {activeTab === "orders" ? (
+            <AdminOrders
+              onSuccess={(msg) => {
+                setErrorMsg("");
+                setSuccessMsg(msg);
+              }}
+              onError={(msg) => {
+                setSuccessMsg("");
+                setErrorMsg(msg);
+              }}
+              onCountChange={setOrdersCount}
+            />
+          ) : (
           <div className="bg-hemp-200 rounded-3xl border border-hemp-200 shadow-sm overflow-hidden">
             <div className="px-6 py-5 border-b border-hemp-200 flex items-center justify-between">
               <h2 className="font-serif text-xl font-bold text-hemp-900 flex items-center gap-2">
@@ -500,6 +553,7 @@ export default function AdminPage() {
               </div>
             )}
           </div>
+          )}
         </div>
       </main>
 
