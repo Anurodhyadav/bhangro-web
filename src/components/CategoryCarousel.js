@@ -14,7 +14,7 @@ export default function CategoryCarousel({
   products = [],
   searchQuery = "",
   selectedCategory = "all",
-  sortBy = "name-asc",
+  sortBy = "default",
 }) {
   const containerRef = useRef(null);
   const [canScrollPrev, setCanScrollPrev] = useState(false);

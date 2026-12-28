@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import { useRouter } from "next/navigation";
 import Image from "next/image";
 import Link from "next/link";
@@ -11,6 +11,8 @@ import {
   Upload,
   X,
   ArrowLeft,
+  ArrowUp,
+  ArrowDown,
   ShieldCheck,
   Package,
   ShoppingBag,
@@ -30,12 +32,28 @@ import {
   getDocs,
   doc,
   setDoc,
-  updateDoc,
   deleteDoc,
   query,
   orderBy,
+  writeBatch,
 } from "firebase/firestore";
 import { ref, uploadBytes, getDownloadURL, deleteObject } from "firebase/storage";
+import {
+  compareByPosition,
+  getCategoryProductsSorted,
+  getNextPositionForCategory,
+  buildReindexedPositions,
+  buildCompactedPositions,
+  hasValidPosition,
+} from "@/utils/productSort";
+
+const DEFAULT_CATEGORIES = [
+  "Backpacks",
+  "Hip Packs",
+  "Side Bags",
+  "Tote Bags",
+  "Accessories",
+];
 
 export default function AdminPage() {
   const { user, isAdmin, loading: authLoading, loginWithGoogle, logout } = useAuth();
@@ -48,6 +66,8 @@ export default function AdminPage() {
   const [isFormOpen, setIsFormOpen] = useState(false);
   const [editingProduct, setEditingProduct] = useState(null);
   const [saving, setSaving] = useState(false);
+  const [reorderingId, setReorderingId] = useState(null);
+  const [categoryFilter, setCategoryFilter] = useState("all");
   const [errorMsg, setErrorMsg] = useState("");
   const [successMsg, setSuccessMsg] = useState("");
 
@@ -56,6 +76,7 @@ export default function AdminPage() {
     name: "",
     price: "",
     category: "Backpacks",
+    position: "",
     color: "",
     fabric: "",
     dimensions: "",
@@ -103,12 +124,56 @@ export default function AdminPage() {
     }
   }, [isAdmin]);
 
+  // All categories present in products + default options
+  const availableCategories = useMemo(() => {
+    const set = new Set();
+    products.forEach((p) => {
+      if (p.category && typeof p.category === "string" && p.category.trim()) {
+        set.add(p.category.trim());
+      }
+    });
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [products]);
+
+  // Map of product id -> 1-based display index inside its category
+  const categoryOrderMap = useMemo(() => {
+    const map = {};
+    availableCategories.forEach((cat) => {
+      const sorted = getCategoryProductsSorted(products, cat);
+      sorted.forEach((p, idx) => {
+        map[p.id] = { index: idx + 1, total: sorted.length };
+      });
+    });
+    return map;
+  }, [products, availableCategories]);
+
+  // Products displayed in the table: sorted by category, then carousel position
+  const displayedProducts = useMemo(() => {
+    const filtered =
+      categoryFilter === "all"
+        ? products
+        : products.filter(
+            (p) => (p.category || "").trim().toLowerCase() === categoryFilter.toLowerCase()
+          );
+
+    return [...filtered].sort((a, b) => {
+      const catCompare = (a.category || "").localeCompare(b.category || "", undefined, {
+        sensitivity: "base",
+      });
+      if (catCompare !== 0) return catCompare;
+      return compareByPosition(a, b);
+    });
+  }, [products, categoryFilter]);
+
   const handleOpenAdd = () => {
+    const defaultCategory = categoryFilter !== "all" ? categoryFilter : "Backpacks";
+    const nextPos = getNextPositionForCategory(products, defaultCategory);
     setEditingProduct(null);
     setFormData({
       name: "",
       price: "",
-      category: "Backpacks",
+      category: defaultCategory,
+      position: String(nextPos),
       color: "Moss Green / Beige",
       fabric: "100% Wild Hemp & Heavy Cotton Canvas",
       dimensions: '17.25"(H) x 12"(W) x 6"(D)',
@@ -123,11 +188,18 @@ export default function AdminPage() {
   };
 
   const handleOpenEdit = (product) => {
+    const cat = product.category || "Backpacks";
+    const orderInfo = categoryOrderMap[product.id];
+    const currentPos = hasValidPosition(product)
+      ? product.position
+      : orderInfo?.index || getNextPositionForCategory(products, cat);
+
     setEditingProduct(product);
     setFormData({
       name: product.name || "",
       price: product.price ? String(product.price) : "",
-      category: product.category || "Backpacks",
+      category: cat,
+      position: String(currentPos),
       color: product.color || "",
       fabric: product.fabric || "",
       dimensions: product.dimensions || "",
@@ -144,6 +216,59 @@ export default function AdminPage() {
     setErrorMsg("");
     setSuccessMsg("");
     setIsFormOpen(true);
+  };
+
+  const handleMovePosition = async (product, direction) => {
+    const category = product.category || "";
+    const sorted = getCategoryProductsSorted(products, category);
+    const currentIndex = sorted.findIndex((p) => p.id === product.id);
+    if (currentIndex === -1) return;
+
+    const targetIndex = direction === "up" ? currentIndex - 1 : currentIndex + 1;
+    if (targetIndex < 0 || targetIndex >= sorted.length) return;
+
+    // Build new order for this category
+    const reordered = [...sorted];
+    const [moved] = reordered.splice(currentIndex, 1);
+    reordered.splice(targetIndex, 0, moved);
+
+    const updates = reordered.map((p, idx) => ({
+      id: p.id,
+      position: idx + 1,
+    }));
+
+    const positionById = Object.fromEntries(updates.map((u) => [u.id, u.position]));
+
+    try {
+      setReorderingId(product.id);
+      setErrorMsg("");
+
+      // Optimistic local state update
+      setProducts((prev) =>
+        prev.map((p) =>
+          positionById[p.id] !== undefined ? { ...p, position: positionById[p.id] } : p
+        )
+      );
+
+      const batch = writeBatch(db);
+      updates.forEach(({ id, position }) => {
+        batch.update(doc(db, "products", id), {
+          position,
+          updatedAt: new Date().toISOString(),
+        });
+      });
+      await batch.commit();
+
+      setSuccessMsg(
+        `Moved "${product.name}" to position #${targetIndex + 1} in ${category}.`
+      );
+    } catch (err) {
+      console.error("Error reordering product:", err);
+      setErrorMsg("Failed to reorder product. " + (err.message || ""));
+      await fetchProducts();
+    } finally {
+      setReorderingId(null);
+    }
   };
 
   const handleImageSelect = (e) => {
@@ -211,6 +336,17 @@ export default function AdminPage() {
         }
       }
 
+      const parsedPosition = parseInt(formData.position, 10);
+      const targetUpdates = buildReindexedPositions(
+        products,
+        formData.category,
+        productId,
+        parsedPosition
+      );
+      const assignedPosition =
+        targetUpdates.find((u) => u.id === productId)?.position || 1;
+
+      const nowIso = new Date().toISOString();
       const productDocData = {
         id: productId,
         slug,
@@ -218,6 +354,7 @@ export default function AdminPage() {
         price: numericPrice,
         formattedPrice,
         category: formData.category,
+        position: assignedPosition,
         color: formData.color.trim(),
         fabric: formData.fabric.trim(),
         dimensions: formData.dimensions.trim(),
@@ -225,17 +362,47 @@ export default function AdminPage() {
         description: formData.description.trim(),
         features: featuresList,
         images: uploadedImageUrls,
-        updatedAt: new Date().toISOString(),
+        updatedAt: nowIso,
       };
 
       if (!editingProduct) {
-        productDocData.createdAt = new Date().toISOString();
+        productDocData.createdAt = nowIso;
       }
 
+      const batch = writeBatch(db);
       const docRef = doc(db, "products", productId);
-      await setDoc(docRef, productDocData, { merge: true });
+      batch.set(docRef, productDocData, { merge: true });
 
-      setSuccessMsg(editingProduct ? "Product updated successfully!" : "Product added successfully!");
+      // Normalize positions for all other items in the target category
+      targetUpdates.forEach(({ id, position }) => {
+        if (id !== productId) {
+          batch.update(doc(db, "products", id), { position, updatedAt: nowIso });
+        }
+      });
+
+      // If category changed while editing, compact the old category too
+      if (
+        editingProduct &&
+        (editingProduct.category || "").trim().toLowerCase() !==
+          formData.category.trim().toLowerCase()
+      ) {
+        const oldCategoryUpdates = buildCompactedPositions(
+          products,
+          editingProduct.category,
+          productId
+        );
+        oldCategoryUpdates.forEach(({ id, position }) => {
+          batch.update(doc(db, "products", id), { position, updatedAt: nowIso });
+        });
+      }
+
+      await batch.commit();
+
+      setSuccessMsg(
+        editingProduct
+          ? `Product updated at position #${assignedPosition} in ${formData.category}!`
+          : `Product added at position #${assignedPosition} in ${formData.category}!`
+      );
       setIsFormOpen(false);
       await fetchProducts();
     } catch (err) {
@@ -253,8 +420,21 @@ export default function AdminPage() {
 
     try {
       setLoadingProducts(true);
+      const batch = writeBatch(db);
       // Delete document from Firestore
-      await deleteDoc(doc(db, "products", product.id));
+      batch.delete(doc(db, "products", product.id));
+
+      // Compact positions for remaining products in this category
+      const compacted = buildCompactedPositions(
+        products,
+        product.category,
+        product.id
+      );
+      const nowIso = new Date().toISOString();
+      compacted.forEach(({ id, position }) => {
+        batch.update(doc(db, "products", id), { position, updatedAt: nowIso });
+      });
+      await batch.commit();
 
       // Attempt to clean up images from Storage if they originate from Firebase Storage
       if (Array.isArray(product.images)) {
@@ -457,22 +637,67 @@ export default function AdminPage() {
             />
           ) : (
           <div className="bg-hemp-200 rounded-3xl border border-hemp-200 shadow-sm overflow-hidden">
-            <div className="px-6 py-5 border-b border-hemp-200 flex items-center justify-between">
-              <h2 className="font-serif text-xl font-bold text-hemp-900 flex items-center gap-2">
-                <Package size={20} className="text-rust-600" /> Catalog Products ({products.length})
-              </h2>
+            <div className="px-6 py-5 border-b border-hemp-300/60 flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <h2 className="font-serif text-xl font-bold text-hemp-900 flex items-center gap-2">
+                  <Package size={20} className="text-rust-600" /> Catalog Products ({displayedProducts.length})
+                </h2>
+                <p className="text-xs text-hemp-700 mt-0.5">
+                  Use the arrows to reorder items within each category carousel.
+                </p>
+              </div>
+
+              {/* Category Filter Pills for managing sequence per carousel */}
+              {availableCategories.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setCategoryFilter("all")}
+                    className={`cursor-pointer rounded-full px-3.5 py-1.5 text-xs font-semibold transition ${
+                      categoryFilter === "all"
+                        ? "bg-hemp-800 text-cream shadow-sm"
+                        : "bg-hemp-100/70 text-hemp-800 hover:bg-hemp-300"
+                    }`}
+                  >
+                    All ({products.length})
+                  </button>
+                  {availableCategories.map((cat) => {
+                    const count = products.filter(
+                      (p) => (p.category || "").trim().toLowerCase() === cat.toLowerCase()
+                    ).length;
+                    return (
+                      <button
+                        key={cat}
+                        type="button"
+                        onClick={() => setCategoryFilter(cat)}
+                        className={`cursor-pointer rounded-full px-3.5 py-1.5 text-xs font-semibold transition ${
+                          categoryFilter === cat
+                            ? "bg-hemp-800 text-cream shadow-sm"
+                            : "bg-hemp-100/70 text-hemp-800 hover:bg-hemp-300"
+                        }`}
+                      >
+                        {cat} ({count})
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
             {loadingProducts ? (
               <div className="p-12 text-center text-hemp-700 flex justify-center items-center gap-2">
                 <Loader2 className="animate-spin" size={20} /> Loading catalog items...
               </div>
-            ) : products.length === 0 ? (
+            ) : displayedProducts.length === 0 ? (
               <div className="p-12 text-center space-y-3">
-                <p className="text-hemp-700 font-medium">No products added yet.</p>
+                <p className="text-hemp-700 font-medium">
+                  {categoryFilter === "all"
+                    ? "No products added yet."
+                    : `No products in ${categoryFilter} yet.`}
+                </p>
                 <button
                   onClick={handleOpenAdd}
-                  className="inline-flex items-center gap-2 text-sm font-bold text-rust-600 hover:underline"
+                  className="inline-flex cursor-pointer items-center gap-2 text-sm font-bold text-rust-600 hover:underline"
                 >
                   <Plus size={16} /> Add your first product
                 </button>
@@ -482,6 +707,7 @@ export default function AdminPage() {
                 <table className="w-full text-left text-sm text-hemp-800">
                   <thead className="bg-hemp-100/50 text-xs uppercase font-bold text-hemp-700 tracking-wider">
                     <tr>
+                      <th className="py-3.5 px-6">Position</th>
                       <th className="py-3.5 px-6">Product</th>
                       <th className="py-3.5 px-6">Category</th>
                       <th className="py-3.5 px-6">Price</th>
@@ -490,10 +716,43 @@ export default function AdminPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-hemp-200">
-                    {products.map((prod) => {
+                    {displayedProducts.map((prod) => {
                       const mainImage = prod.images?.[0] || null;
+                      const orderInfo = categoryOrderMap[prod.id] || { index: 1, total: 1 };
+                      const isFirst = orderInfo.index <= 1;
+                      const isLast = orderInfo.index >= orderInfo.total;
+                      const isReordering = reorderingId === prod.id;
                       return (
-                        <tr onClick={() => handleOpenEdit(prod)}  key={prod.id} className="hover:bg-hemp-200/50 cursor-pointer transition">
+                        <tr onClick={() => handleOpenEdit(prod)} key={prod.id} className="hover:bg-hemp-200/50 cursor-pointer transition">
+                          <td className="py-4 px-6" onClick={(e) => e.stopPropagation()}>
+                            <div className="flex items-center gap-2">
+                              <span className="inline-flex h-7 min-w-8 items-center justify-center rounded-full bg-hemp-100/80 border border-hemp-300 px-2 text-xs font-bold text-hemp-900">
+                                #{orderInfo.index}
+                              </span>
+                              <div className="flex flex-col gap-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() => handleMovePosition(prod, "up")}
+                                  disabled={isFirst || isReordering}
+                                  aria-label={`Move ${prod.name} up in ${prod.category}`}
+                                  title={`Move earlier in ${prod.category}`}
+                                  className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded bg-hemp-100/70 text-hemp-800 hover:bg-rust-500 hover:text-cream disabled:opacity-30 disabled:cursor-not-allowed transition"
+                                >
+                                  <ArrowUp size={12} />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleMovePosition(prod, "down")}
+                                  disabled={isLast || isReordering}
+                                  aria-label={`Move ${prod.name} down in ${prod.category}`}
+                                  title={`Move later in ${prod.category}`}
+                                  className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded bg-hemp-100/70 text-hemp-800 hover:bg-rust-500 hover:text-cream disabled:opacity-30 disabled:cursor-not-allowed transition"
+                                >
+                                  <ArrowDown size={12} />
+                                </button>
+                              </div>
+                            </div>
+                          </td>
                           <td className="py-4 px-6">
                             <div className="flex items-center gap-4">
                               <div className="relative h-14 w-14 flex-shrink-0 rounded-xl bg-hemp-100/50 overflow-hidden border border-hemp-200">
@@ -533,7 +792,7 @@ export default function AdminPage() {
                           </td>
                           <td className="py-4 px-6 text-right space-x-2">
                             <button
-                              onClick={() => handleOpenEdit(prod)}
+                              onClick={(e) => { e.stopPropagation(); handleOpenEdit(prod); }}
                               className="inline-flex cursor-pointer items-center gap-1.5 px-3 py-1.5 rounded-full bg-hemp-200 text-hemp-900 hover:bg-rust-500 hover:text-cream text-xs font-semibold transition"
                             >
                               <Pencil size={14} /> Edit
@@ -613,15 +872,58 @@ export default function AdminPage() {
                   </label>
                   <select
                     value={formData.category}
-                    onChange={(e) => setFormData({ ...formData, category: e.target.value })}
+                    onChange={(e) => {
+                      const nextCategory = e.target.value;
+                      const suggestedPos = String(
+                        getNextPositionForCategory(
+                          products.filter((p) => p.id !== editingProduct?.id),
+                          nextCategory
+                        )
+                      );
+                      setFormData({
+                        ...formData,
+                        category: nextCategory,
+                        position:
+                          editingProduct && editingProduct.category === nextCategory
+                            ? formData.position
+                            : suggestedPos,
+                      });
+                    }}
                     className="w-full rounded-xl border border-hemp-300 bg-hemp-200 px-4 py-2.5 text-sm text-hemp-900 focus:outline-none focus:ring-2 focus:ring-rust-500"
                   >
-                    <option value="Backpacks">Backpacks</option>
-                    <option value="Hip Packs">Hip Packs</option>
-                    <option value="Side Bags">Side Bags</option>
-                    <option value="Tote Bags">Tote Bags</option>
-                    <option value="Accessories">Accessories</option>
+                    {DEFAULT_CATEGORIES.map((cat) => (
+                      <option key={cat} value={cat}>
+                        {cat}
+                      </option>
+                    ))}
                   </select>
+                </div>
+
+                {/* Carousel Position */}
+                <div>
+                  <label className="block text-xs font-bold uppercase tracking-wider text-hemp-800 mb-1">
+                    Carousel Position
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    step="1"
+                    placeholder="1"
+                    value={formData.position}
+                    onChange={(e) => setFormData({ ...formData, position: e.target.value })}
+                    className="w-full rounded-xl border border-hemp-300 bg-hemp-200 px-4 py-2.5 text-sm text-hemp-900 focus:outline-none focus:ring-2 focus:ring-rust-500"
+                  />
+                  <p className="mt-1 text-[11px] text-hemp-700">
+                    1 = first in {formData.category} carousel (
+                    {
+                      products.filter(
+                        (p) =>
+                          (p.category || "").trim().toLowerCase() ===
+                          formData.category.trim().toLowerCase()
+                      ).length
+                    }{" "}
+                    items currently). Other items shift automatically.
+                  </p>
                 </div>
 
                 {/* Color */}

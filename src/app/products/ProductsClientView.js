@@ -5,10 +5,11 @@ import { Search, ArrowUpDown, Sparkles, Filter } from "lucide-react";
 import Navbar from "@/components/Navbar";
 import Footer from "@/components/Footer";
 import CategoryCarousel from "@/components/CategoryCarousel";
+import { compareByPosition } from "@/utils/productSort";
 
 export default function ProductsClientView({ initialProducts = [] }) {
   const [searchQuery, setSearchQuery] = useState("");
-  const [sortBy, setSortBy] = useState("name-asc"); // name-asc | name-desc | price-low | price-high
+  const [sortBy, setSortBy] = useState("default"); // default | name-asc | name-desc | price-low | price-high
   const [selectedCategory, setSelectedCategory] = useState("all");
 
   // Derive all unique categories dynamically and sort alphabetically
@@ -53,7 +54,9 @@ export default function ProductsClientView({ initialProducts = [] }) {
       if (matchingProducts.length > 0) {
         // 4. Sort within this carousel group
         const sortedProducts = [...matchingProducts].sort((a, b) => {
-          if (sortBy === "name-asc") {
+          if (sortBy === "default") {
+            return compareByPosition(a, b);
+          } else if (sortBy === "name-asc") {
             return (a.name || "").localeCompare(b.name || "", undefined, {
               sensitivity: "base",
             });
@@ -87,6 +90,7 @@ export default function ProductsClientView({ initialProducts = [] }) {
   const handleClearAll = () => {
     setSearchQuery("");
     setSelectedCategory("all");
+    setSortBy("default");
   };
 
   return (
@@ -172,6 +176,7 @@ export default function ProductsClientView({ initialProducts = [] }) {
                   onChange={(e) => setSortBy(e.target.value)}
                   className="w-full appearance-none rounded-full border border-hemp-300 bg-hemp-200 pl-10 pr-8 py-3 text-sm font-medium text-hemp-900 focus:outline-none focus:ring-2 focus:ring-rust-500 shadow-sm cursor-pointer"
                 >
+                  <option value="default">Sort by: Default Order</option>
                   <option value="name-asc">Sort by: Name (A–Z)</option>
                   <option value="name-desc">Sort by: Name (Z–A)</option>
                   <option value="price-low">Sort by: Price (Low → High)</option>
